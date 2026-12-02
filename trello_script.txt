@@ -1,0 +1,343 @@
+// ==UserScript==
+// @name         Better Trello - List Width & Card Formatting
+// @namespace    https://trello.com/
+// @version      3.5
+// @description  Custom list width + optimized card title formatting (#tag @person [project]) + hidden bottom island
+// @author       Better Trello
+// @match        https://trello.com/*
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_addStyle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const DEFAULT_LIST_WIDTH = 330;
+  let listWidth = GM_getValue('listWidth', DEFAULT_LIST_WIDTH);
+
+  // ── CSS ───────────────────────────────────────────────────────────────────
+
+  GM_addStyle(`
+    [bttr-list-width] [data-testid="list"],
+    [bttr-list-width] .js-list,
+    [bttr-list-width] .list-wrapper,
+    [bttr-list-width] #board > li > div {
+      width: var(--bttr-list-width, 330px) !important;
+      min-width: 272px !important;
+      max-width: none !important;
+      flex-shrink: 0 !important;
+    }
+
+    ::highlight(bttr-tag) {
+      color: #0052cc;
+    }
+
+    ::highlight(bttr-person) {
+      color: #e06c00;
+    }
+
+    ::highlight(bttr-project) {
+      text-shadow: 0.4px 0 0 currentcolor, -0.4px 0 0 currentcolor;
+    }
+
+    .bttr-prio,
+    .bttr-prio > * {
+      background-color: #ffd6d6 !important;
+    }
+
+    #island-nav {
+      display: none !important;
+    }
+
+    #bttr-panel {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 99999;
+      background: #fff;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      padding: 14px 16px;
+      box-shadow: 0 4px 16px rgba(0,0,0,.18);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      color: #172b4d;
+      min-width: 220px;
+      display: none;
+    }
+
+    #bttr-panel h3 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    #bttr-panel label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      gap: 8px;
+    }
+
+    #bttr-panel input[type="number"] {
+      width: 72px;
+      padding: 3px 6px;
+      border: 1px solid #aaa;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+
+    #bttr-panel button {
+      width: 100%;
+      margin-top: 6px;
+      padding: 6px;
+      background: #0052cc;
+      color: #fff;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+
+    #bttr-panel button:hover {
+      background: #0747a6;
+    }
+
+    #bttr-toggle {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 99999;
+      background: #0052cc;
+      color: #fff;
+      border: none;
+      border-radius: 50%;
+      width: 40px;
+      height: 40px;
+      font-size: 18px;
+      cursor: pointer;
+      box-shadow: 0 2px 8px rgba(0,0,0,.25);
+    }
+
+    #bttr-toggle:hover {
+      background: #0747a6;
+    }
+  `);
+
+  // ── List width ────────────────────────────────────────────────────────────
+
+  function applyListWidth() {
+    document.body.setAttribute('bttr-list-width', '');
+    document.body.style.setProperty(
+      '--bttr-list-width',
+      `${listWidth}px`
+    );
+  }
+
+  // ── Card formatting ───────────────────────────────────────────────────────
+  //
+  // Nie modyfikujemy DOM-u Trello (React traci wtedy referencje do węzłów
+  // tekstowych i przestaje odświeżać tytuły). Kolory nakładamy przez
+  // CSS Custom Highlight API.
+  //
+
+  const TITLE_SELECTOR =
+    'a[data-testid="card-name"], .js-card-name, [data-testid="card-name"]';
+
+  const PATTERNS = {
+    'bttr-project': /\[[^\]]+\]/g,
+    'bttr-tag': /#\S+/g,
+    'bttr-person': /@\S+/g
+  };
+
+  const hasHighlights =
+    typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight !== 'undefined';
+
+  function applyHighlights() {
+    if (!hasHighlights) return;
+
+    const groups = {};
+    for (const name of Object.keys(PATTERNS)) groups[name] = [];
+
+    document.querySelectorAll(TITLE_SELECTOR).forEach((el) => {
+      if (el.isContentEditable || el.closest('[contenteditable="true"]')) {
+        return;
+      }
+
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node;
+
+      while ((node = walker.nextNode())) {
+        const text = node.nodeValue;
+        if (!text || !/[#@\[]/.test(text)) continue;
+
+        for (const [name, regex] of Object.entries(PATTERNS)) {
+          regex.lastIndex = 0;
+          let m;
+          while ((m = regex.exec(text))) {
+            const range = new Range();
+            range.setStart(node, m.index);
+            range.setEnd(node, m.index + m[0].length);
+            groups[name].push(range);
+          }
+        }
+      }
+    });
+
+    for (const [name, ranges] of Object.entries(groups)) {
+      CSS.highlights.set(name, new Highlight(...ranges));
+    }
+  }
+
+  // ── PRIO cards ────────────────────────────────────────────────────────────
+
+  const LABEL_SELECTOR =
+    '[data-testid="compact-card-label"], [data-testid="card-label"], .card-label';
+  const CARD_SELECTOR =
+    '[data-testid="trello-card"], [data-testid="list-card"], .list-card';
+
+  function markPrioCards() {
+    const prio = new Set();
+
+    document.querySelectorAll(LABEL_SELECTOR).forEach((label) => {
+      const text = [
+        label.textContent,
+        label.getAttribute('aria-label'),
+        label.getAttribute('title')
+      ].join(' ');
+
+      if (/\bPRIO\b/i.test(text)) {
+        const card = label.closest(CARD_SELECTOR);
+        if (card) prio.add(card);
+      }
+    });
+
+    document.querySelectorAll('.bttr-prio').forEach((card) => {
+      if (!prio.has(card)) card.classList.remove('bttr-prio');
+    });
+
+    prio.forEach((card) => card.classList.add('bttr-prio'));
+  }
+
+  // ── Mutation Observer ─────────────────────────────────────────────────────
+  //
+  // Zmiany w DOM (w tym edycja tytułu = characterData) uruchamiają
+  // odświeżenie z debounce. Skrypt nie zmienia DOM-u tytułów, więc
+  // nie ma pętli.
+  //
+
+  let refreshTimer = null;
+
+  function refresh() {
+    applyHighlights();
+    markPrioCards();
+  }
+
+  function scheduleRefresh() {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, 100);
+  }
+
+  const observer = new MutationObserver(scheduleRefresh);
+
+  function startObserver() {
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    });
+  }
+
+  // ── Settings panel ────────────────────────────────────────────────────────
+
+  function buildPanel() {
+    if (document.getElementById('bttr-toggle')) {
+      return;
+    }
+
+    const toggle = document.createElement('button');
+
+    toggle.id = 'bttr-toggle';
+    toggle.title = 'Better Trello';
+    toggle.textContent = '⚙';
+
+    document.body.appendChild(toggle);
+
+    const panel = document.createElement('div');
+
+    panel.id = 'bttr-panel';
+
+    panel.innerHTML = `
+      <h3>🗂 Better Trello</h3>
+      <label>
+        List width (px)
+        <input
+          id="bttr-lw"
+          type="number"
+          min="200"
+          max="800"
+          step="10"
+          value="${listWidth}"
+        >
+      </label>
+      <button id="bttr-save">✓ Apply & Save</button>
+    `;
+
+    document.body.appendChild(panel);
+
+    toggle.addEventListener('click', () => {
+      const open = panel.style.display === 'block';
+
+      panel.style.display = open ? 'none' : 'block';
+
+      toggle.style.bottom = open
+        ? '20px'
+        : `${panel.offsetHeight + 28}px`;
+    });
+
+    panel
+      .querySelector('#bttr-save')
+      .addEventListener('click', () => {
+        const value = parseInt(
+          panel.querySelector('#bttr-lw').value,
+          10
+        );
+
+        listWidth = Number.isFinite(value)
+          ? Math.min(800, Math.max(200, value))
+          : DEFAULT_LIST_WIDTH;
+
+        GM_setValue('listWidth', listWidth);
+
+        panel.querySelector('#bttr-lw').value = listWidth;
+
+        applyListWidth();
+
+        panel.style.display = 'none';
+        toggle.style.bottom = '20px';
+      });
+  }
+
+  // ── Init ──────────────────────────────────────────────────────────────────
+
+  function init() {
+    applyListWidth();
+    buildPanel();
+
+    refresh();
+    startObserver();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener(
+      'DOMContentLoaded',
+      init,
+      { once: true }
+    );
+  } else {
+    init();
+  }
+
+})();
